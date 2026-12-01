@@ -1066,6 +1066,8 @@ def patch_unet_for_anima_ref(
         options = kwargs.get("transformer_options") or {}
         if options.get(OPTIONS_REF_KEY) is not patch_token or options.get(NO_REF_KEY):
             return orig_forward(x, timesteps, context, padding_mask=padding_mask, **kwargs)
+        if (negpip_mask := kwargs.get("c_negpip_mask")) is not None and "negpip_mask" not in options:
+            options = {**options, "negpip_mask": negpip_mask}
 
         adapter.install(dm)
         previous = _active["key"]
