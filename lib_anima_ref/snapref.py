@@ -18,6 +18,7 @@ from backend.utils import pad_to_patch_size
 from .adapter import (
     ATTENTION_BIAS_KEY,
     NO_REF_KEY,
+    _adapter_block_map,
     _flatten_alpha,
     _frame_positions,
     _project_attention,
@@ -30,10 +31,8 @@ from .adapter import (
 
 SNAPREF_KEY = "anima_snapref"
 _SNAPREF_MEM_KEY = "_anima_snapref_preserved_memory"
-_BASE_BLOCKS_IN_29B = (
-    0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 18, 19,
-    20, 22, 23, 25, 26, 28, 29, 31, 32, 34, 35, 37, 38, 39,
-)
+BRANCH_PREFIX = "anima_ref_kv.branch."
+BRANCH_MODES = ("style",)
 
 
 def _read_lora_matrix(handle, key: str) -> torch.Tensor:
@@ -68,19 +67,45 @@ def _load_weights(path: str, mtime_ns: int):
             up = _read_lora_matrix(handle, stem + ".lora_up")
             scale = float(handle.get_tensor(stem + ".alpha")) / down.shape[0]
             weights.setdefault(module, {})[stream] = down, up, scale
+
+        specs = metadata.get("branches") or {}
+        found_branches: dict[str, dict[str, list]] = {}
+        for key in keys:
+            if not (key.startswith(BRANCH_PREFIX) and key.endswith(".down")):
+                continue
+            stem = key.removesuffix(".down")
+            branch, module = stem[len(BRANCH_PREFIX) :].split(".", 1)
+            if branch not in specs:
+                raise ValueError(f"SnapRef branch {branch!r} has weights without metadata entry.")
+            down = _read_lora_matrix(handle, key)
+            up = _read_lora_matrix(handle, stem + ".up")
+            scale = float(handle.get_tensor(stem + ".alpha")) / down.shape[0]
+            found_branches.setdefault(branch, {})[module] = [down, up, scale]
+
+        branches: dict[str, dict] = {}
+        for branch, spec in specs.items():
+            stream, combine = spec.get("stream"), spec.get("combine", "add")
+            if stream not in ("ref", "tgt") or combine != "add":
+                raise ValueError(
+                    f"Unsupported SnapRef branch {branch!r} (stream={stream!r}, combine={combine!r})."
+                )
+            if branch in found_branches:
+                branches[branch] = {
+                    "stream": stream,
+                    "modes": list(spec.get("modes") or []),
+                    "modules": found_branches[branch],
+                }
+
         mode_embed = handle.get_tensor("anima_ref_kv.mode_embed") if "anima_ref_kv.mode_embed" in keys else None
     if {stream for streams in weights.values() for stream in streams} != {"ref", "tgt"}:
         raise ValueError("SnapRef needs both reference and target LoRA weights.")
-    return metadata, weights, mode_embed
+    return metadata, weights, branches, mode_embed
 
 
-def _block_map(weights, model_blocks: int):
-    indices = {int(name.split(".")[1]) for name in weights if name.startswith("blocks.")}
-    if indices == set(range(model_blocks)):
-        return tuple(range(model_blocks))
-    if model_blocks == 40 and indices == set(range(28)):
-        return _BASE_BLOCKS_IN_29B
-    raise ValueError(f"SnapRef weights for {len(indices)} blocks do not match the {model_blocks}-block model.")
+def _block_map(weights, branches, model_blocks: int):
+    all_modules = set(weights).union(*(b["modules"] for b in branches.values()))
+    indices = {int(name.split(".")[1]) for name in all_modules if name.startswith("blocks.")}
+    return _adapter_block_map(indices, model_blocks)
 
 
 @torch.inference_mode()
@@ -102,20 +127,40 @@ class _ForwardState:
     kv: list | None = None
     bias: torch.Tensor | None = None
     rows: tuple[list[int], list[int]] | None = None
+    reads_ref: bool = False
 
 
-def _lora_forward(original, streams, state, cache, token):
+def _lora_forward(original, streams, module_branches, active_branches, state, cache, token):
     def forward(x, *args, **kwargs):
         out = original(x, *args, **kwargs)
-        weights = streams.get(state.stream)
-        if weights is None:
+        stream = state.stream
+        weights = streams.get(stream)
+        if weights is not None:
+            down, up, scale = weights
+            key = (token, "stream", stream, id(down), x.device, x.dtype)
+            if key not in cache:
+                cache[key] = down.to(x), up.to(x)
+            down, up = cache[key]
+            out = out + F.linear(F.linear(x, down), up) * scale
+        if not module_branches or not active_branches:
             return out
-        down, up, scale = weights
-        key = (token, id(down), x.device, x.dtype)
-        if key not in cache:
-            cache[key] = down.to(x), up.to(x)
-        down, up = cache[key]
-        return out + F.linear(F.linear(x, down), up) * scale
+        for bname in active_branches:
+            entry = module_branches.get(bname)
+            if entry is None or entry[3] != stream or (stream != "ref" and not state.reads_ref):
+                continue
+            down, up, scale, _ = entry
+            key = (token, "branch", bname, id(down), x.device, x.dtype)
+            if key not in cache:
+                cache[key] = down.to(x), up.to(x)
+            down, up = cache[key]
+            delta = F.linear(F.linear(x, down), up) * scale
+            if stream != "ref" and state.rows is not None:
+                cond_rows = state.rows[0]
+                mask = torch.zeros(delta.shape[0], device=delta.device, dtype=delta.dtype)
+                mask[cond_rows] = 1
+                delta = delta * mask.view(-1, *([1] * (delta.ndim - 1)))
+            out = out + delta
+        return out
 
     return forward
 
@@ -237,25 +282,45 @@ def patch_unet_for_snapref(
     if not references or all(weight == 0 for _, weight in references):
         return unet
     dm = unet.get_model_object("diffusion_model")
-    metadata, weights, mode_embed = _load_weights(os.path.abspath(path), os.stat(path).st_mtime_ns)
+    metadata, weights, branches, mode_embed = _load_weights(os.path.abspath(path), os.stat(path).st_mtime_ns)
     modes = metadata.get("modes", ["cs"])
+    active_branches = tuple(name for name, b in branches.items() if mode in b["modes"])
     if mode not in modes:
+        if mode in BRANCH_MODES:
+            raise ValueError(
+                f"This SnapRef adapter has no {mode!r} mode (supported: {', '.join(modes)}). "
+                "Style mode requires an adapter with a style branch such as snapref_v2s_pre1."
+            )
         raise ValueError(f"This SnapRef adapter does not support the {mode!r} mode.")
+    if mode in BRANCH_MODES and (
+        mode_embed is None or mode_embed.shape[0] <= modes.index(mode) or not active_branches
+    ):
+        raise ValueError(
+            f"This SnapRef adapter lists {mode!r} mode but is missing its mode embedding or branch weights."
+        )
     if mode_embed is not None:
         mode_embed = mode_embed[modes.index(mode)]
-    block_map = _block_map(weights, len(dm.blocks))
+    block_map = _block_map(weights, branches, len(dm.blocks))
 
     m = unet.clone()
     state = _ForwardState()
     token = object()
-    for name, streams in weights.items():
-        if name.startswith("blocks."):
-            _, index, suffix = name.split(".", 2)
-            name = f"blocks.{block_map[int(index)]}.{suffix}"
-        attr = f"diffusion_model.{name}.forward"
+    all_names = list(weights) + sorted({n for b in branches.values() for n in b["modules"]} - set(weights))
+    for name in all_names:
+        streams = weights.get(name, {})
+        module_branches = {
+            bname: [*b["modules"][name], b["stream"]]
+            for bname, b in branches.items()
+            if name in b["modules"]
+        }
+        target_name = name
+        if target_name.startswith("blocks."):
+            _, index, suffix = target_name.split(".", 2)
+            target_name = f"blocks.{block_map[int(index)]}.{suffix}"
+        attr = f"diffusion_model.{target_name}.forward"
         original = m.get_model_object(attr)
         original = getattr(original, "_snapref_inner", original)
-        wrapped = _lora_forward(original, streams, state, cache, token)
+        wrapped = _lora_forward(original, streams, module_branches, active_branches, state, cache, token)
         wrapped._snapref_inner = original
         m.add_object_patch(attr, wrapped)
 
@@ -271,7 +336,13 @@ def patch_unet_for_snapref(
     tokens = sum((ref.shape[-2] // dm.patch_spatial) * (ref.shape[-1] // dm.patch_spatial) for ref, _ in references)
     kv_bytes = 2 * len(dm.blocks) * tokens * dm.blocks[0].x_dim * dtype_size
     lora_bytes = sum((a.numel() + b.numel()) * dtype_size for streams in weights.values() for a, b, _ in streams.values())
-    reserve_bytes = kv_bytes + lora_bytes
+    branch_bytes = sum(
+        (b["modules"][n][0].numel() + b["modules"][n][1].numel()) * dtype_size
+        for bname in active_branches
+        for b in (branches[bname],)
+        for n in b["modules"]
+    )
+    reserve_bytes = kv_bytes + lora_bytes + branch_bytes
     prev_reserve = m.model_options.get("transformer_options", {}).get(_SNAPREF_MEM_KEY, 0)
     m.add_extra_preserved_memory_during_sampling(reserve_bytes - prev_reserve)
     m.set_transformer_option(_SNAPREF_MEM_KEY, reserve_bytes)
@@ -288,7 +359,8 @@ def patch_unet_for_snapref(
         try:
             flags = options.get("cond_or_uncond") or [0]
             use = [not options.get(NO_REF_KEY) and (f == 0 or in_uncond) for f in flags]
-            if any(use):
+            state.reads_ref = any(use)
+            if state.reads_ref:
                 target = (tuple(x.shape[-2:]), x.device, x.dtype)
                 cached = cache.get(kv_key)
                 if cached is None or cached[0] != target:
@@ -309,6 +381,7 @@ def patch_unet_for_snapref(
             state.stream = "tgt"
             return original_forward(x, timesteps, context, padding_mask=padding_mask, **kwargs)
         finally:
+            state.reads_ref = False
             state.stream = state.record = state.kv = state.bias = state.rows = None
 
     reference_context = context.detach().cpu()

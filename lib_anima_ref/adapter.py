@@ -42,6 +42,8 @@ HF_REPO = "ElectronGirl/anima-ref-adapter"
 V2_LORA_FILENAME = "anima_ref_adapter_v2_r64.safetensors"
 PILOT_LORA_FILENAME = "anima_ref_adapter_pilot_r32.safetensors"
 SNAPREF_REPOS = {
+    "snapref_v2s_pre1.safetensors": "0ppxnhximxr/snapref-v2s",
+    "snapref_v2s_pre1_fp8.safetensors": "0ppxnhximxr/snapref-v2s",
     "snapref_v1a.safetensors": "0ppxnhximxr/snapref-v1a",
     "snapref_v1a_fp8.safetensors": "0ppxnhximxr/snapref-v1a",
     "snapref_v1b.safetensors": "0ppxnhximxr/snapref-v1b",
@@ -56,10 +58,18 @@ SNAPREF_STABLE_URLS = {
     "snapref_v2a.safetensors": "https://civitai.com/api/download/models/3457619?fileId=3358798",
     "snapref_v2a_fp8.safetensors": "https://civitai.com/api/download/models/3457619?fileId=3361791",
 }
-SNAPREF_FILES = (*SNAPREF_STABLE_URLS, *SNAPREF_REPOS)
+SNAPREF_STYLE_FILES = (
+    "snapref_v2s_pre1.safetensors",
+    "snapref_v2s_pre1_fp8.safetensors",
+)
+SNAPREF_FILES = tuple(dict.fromkeys((*SNAPREF_STABLE_URLS, *SNAPREF_STYLE_FILES, *SNAPREF_REPOS)))
 DOWNLOADABLE_FILES = (V2_LORA_FILENAME, PILOT_LORA_FILENAME, *SNAPREF_FILES)
 NO_REF_KEY = "anima_ref_off"
 ATTENTION_BIAS_KEY = "anima_ref_attention_bias"
+
+# Anima-2.9B inserts these blocks into the 28-block base, shifting its original layers.
+_INSERTED_29B = frozenset((2, 5, 8, 11, 14, 17, 21, 24, 27, 30, 33, 36))
+_BASE_BLOCKS_IN_29B = tuple(i for i in range(40) if i not in _INSERTED_29B)
 
 _adapters: dict[tuple, "_Adapter"] = {}
 _active = {"key": None}
@@ -147,6 +157,18 @@ def is_snapref_adapter(path: Optional[str]) -> bool:
             return bool(snapref_metadata(handle))
     except Exception:
         return False
+
+
+def snapref_modes(path: Optional[str]) -> list[str]:
+    if not path:
+        return []
+    try:
+        with safe_open(path, "pt") as handle:
+            meta = snapref_metadata(handle)
+    except Exception:
+        return []
+    modes = meta.get("modes")
+    return list(modes) if isinstance(modes, list) else (["cs"] if meta else [])
 
 
 def anima_ref_metadata(path: Optional[str]) -> dict:
@@ -319,7 +341,7 @@ def download_pilot_lora() -> tuple[str, str]:
     return download_adapter_lora(PILOT_LORA_FILENAME)
 
 
-def _adapter_key(path: str, strength: float, num_blocks: int) -> tuple:
+def _adapter_key(path: str, strength: float, num_blocks: int = 28) -> tuple:
     abs_path = os.path.abspath(path)
     try:
         mtime = os.path.getmtime(abs_path)
@@ -328,37 +350,18 @@ def _adapter_key(path: str, strength: float, num_blocks: int) -> tuple:
     return (abs_path, mtime, float(strength), int(num_blocks))
 
 
-def _remap_anima_blocks(weights: dict[str, list], num_blocks: int) -> dict[str, list]:
-    loaded_indices = set()
-    for name in weights:
-        parts = name.split(".")
-        if len(parts) >= 2 and parts[0] == "blocks" and parts[1].isdigit():
-            loaded_indices.add(int(parts[1]))
-
-    if not loaded_indices or len(loaded_indices) == num_blocks:
-        return weights
-
-    loaded_n = len(loaded_indices)
-    mapping = None
-    try:
-        from backend.nn.anima import BLOCK_MAPPINGS
-
-        mapping = BLOCK_MAPPINGS.get((loaded_n, num_blocks))
-    except Exception:
-        pass
-
-    if mapping is None:
-        return weights
-
-    remapped: dict[str, list] = {}
-    for block_idx, source_idx in enumerate(mapping):
-        prefix_src = f"blocks.{source_idx}."
-        prefix_dst = f"blocks.{block_idx}."
-        for name, entry in weights.items():
-            if name.startswith(prefix_src):
-                target_name = prefix_dst + name[len(prefix_src) :]
-                remapped[target_name] = [entry[0].clone(), entry[1].clone(), entry[2]]
-    return remapped
+def _adapter_block_map(indices, model_blocks: int) -> tuple[int, ...]:
+    indices = set(indices)
+    if not indices:
+        raise ValueError("Adapter has no diffusion block weights.")
+    if max(indices) + 1 == model_blocks:
+        return tuple(range(model_blocks))
+    if model_blocks == 40 and indices == set(range(28)):
+        return _BASE_BLOCKS_IN_29B
+    raise ValueError(
+        f"Adapter covers {max(indices) + 1} blocks but the model has {model_blocks}. "
+        "Only native layouts and the 28-to-40-block Anima-2.9B expansion are supported."
+    )
 
 
 class _Adapter:
@@ -414,16 +417,28 @@ class _Adapter:
                 f"Anima Ref Adapter requires '{V2_LORA_FILENAME}' or another Anima reference adapter."
             )
 
-        self.weights = _remap_anima_blocks(anima_weights, num_blocks)
+        self.weights = anima_weights
+        self.block_indices = {int(n.split(".")[1]) for n in self.weights if n.startswith("blocks.")}
+        self.on_device: dict[str, tuple[torch.Tensor, torch.Tensor, float]] = {}
 
     @property
     def nbytes(self) -> int:
         return sum(down.numel() * 2 + up.numel() * 2 for down, up, _ in self.weights.values())
 
+    def delta(self, name: str, x: torch.Tensor) -> torch.Tensor:
+        weights = self.on_device.get(name)
+        if weights is None or weights[0].device != x.device or weights[0].dtype != x.dtype:
+            down, up, scale = self.weights[name]
+            weights = self.on_device[name] = (
+                down.to(device=x.device, dtype=x.dtype),
+                up.to(device=x.device, dtype=x.dtype),
+                scale,
+            )
+        return F.linear(F.linear(x, weights[0]), weights[1]) * weights[2]
+
     def offload(self) -> None:
-        """Move weights back to CPU after sampling to release GPU VRAM."""
-        for entry in self.weights.values():
-            entry[0], entry[1] = entry[0].cpu(), entry[1].cpu()
+        """Drop device copies of LoRA weights after sampling while keeping CPU master weights intact."""
+        self.on_device.clear()
 
     @classmethod
     def get(cls, path: str, strength: float, num_blocks: int = 28) -> "_Adapter":
@@ -433,38 +448,38 @@ class _Adapter:
         return _adapters[key]
 
     def install(self, diffusion_model: torch.nn.Module) -> None:
-        installed_count = 0
-        for name, entry in self.weights.items():
+        blocks = getattr(diffusion_model, "blocks", None)
+        if not blocks:
+            raise RuntimeError("Anima Ref Adapter requires an Anima diffusion model with diffusion_model.blocks.")
+        block_map = _adapter_block_map(self.block_indices, len(blocks))
+        targets = []
+        for name in self.weights:
+            target_path = name
+            if name.startswith("blocks."):
+                _, index, suffix = name.split(".", 2)
+                target_path = f"blocks.{block_map[int(index)]}.{suffix}"
             try:
-                module = diffusion_model.get_submodule(name)
-            except AttributeError:
-                continue
+                module = diffusion_model.get_submodule(target_path)
+            except AttributeError as exc:
+                raise RuntimeError(
+                    f"[Anima Ref Adapter] Missing target module '{target_path}' on diffusion_model."
+                ) from exc
+            targets.append((module, name))
 
+        for module, name in targets:
             installed = getattr(module, HOOKS_ATTR, None)
             if installed is None:
                 installed = {}
                 setattr(module, HOOKS_ATTR, installed)
             if self.key in installed:
-                installed_count += 1
                 continue
 
-            def hook(module, inputs, output, entry=entry, key=self.key):
+            def hook(module, inputs, output, name=name, adapter=self, key=self.key):
                 if _active["key"] != key:
                     return output
-                x = inputs[0]
-                if entry[0].device != x.device or entry[0].dtype != x.dtype:
-                    entry[0] = entry[0].to(device=x.device, dtype=x.dtype)
-                    entry[1] = entry[1].to(device=x.device, dtype=x.dtype)
-                return output + F.linear(F.linear(x, entry[0]), entry[1]) * entry[2]
+                return output + adapter.delta(name, inputs[0])
 
             installed[self.key] = module.register_forward_hook(hook)
-            installed_count += 1
-
-        if installed_count == 0:
-            raise RuntimeError(
-                f"[Anima Ref Adapter] Failed to install forward hooks into diffusion_model. "
-                f"The selected LoRA does not match Anima DiT architecture."
-            )
 
 
 # region v2 Asymmetric Attention Engine
@@ -605,13 +620,32 @@ def asym_forward(dm, x: torch.Tensor, timesteps: torch.Tensor, context: torch.Te
     return out[:, :, : orig_shape[-3], : orig_shape[-2], : orig_shape[-1]]
 
 
+_FP64_ARITH: dict[str, bool] = {}
+
+
+def _fp64_arith_ok(device: torch.device) -> bool:
+    key = getattr(device, "type", None) or str(device)
+    hit = _FP64_ARITH.get(key)
+    if hit is not None:
+        return hit
+    try:
+        t = torch.ones(8, device=device, dtype=torch.float64)
+        float((t * 2.0 + 1.0).sum().item())
+        ok = True
+    except Exception:
+        ok = False
+    _FP64_ARITH[key] = ok
+    return ok
+
+
 def _correct(guided: torch.Tensor, pos: torch.Tensor, correction: str, rescale_phi: float = 0.5) -> torch.Tensor:
     """APG (drop parallel guidance component) or CFG rescale."""
     dims = tuple(range(1, pos.ndim))
     corr = str(correction).lower()
     if corr == "apg":
-        update = (guided - pos).double()
-        unit = F.normalize(pos.double().flatten(1), dim=1).view_as(pos)
+        acc_dtype = torch.float64 if _fp64_arith_ok(pos.device) else torch.float32
+        update = (guided - pos).to(acc_dtype)
+        unit = F.normalize(pos.to(acc_dtype).flatten(1), dim=1).view_as(pos)
         parallel = (update * unit).sum(dim=dims, keepdim=True) * unit
         return pos + (update - parallel).to(pos.dtype)
     if corr == "rescale":

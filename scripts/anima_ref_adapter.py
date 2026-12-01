@@ -37,7 +37,15 @@ from lib_anima_ref import (
     patch_unet_for_anima_ref,
     patch_unet_for_safe_pag,
 )
-from lib_anima_ref.adapter import DOWNLOADABLE_FILES, SNAPREF_FILES, anima_ref_metadata, is_snapref_adapter, logger
+from lib_anima_ref.adapter import (
+    DOWNLOADABLE_FILES,
+    SNAPREF_FILES,
+    SNAPREF_STYLE_FILES,
+    anima_ref_metadata,
+    is_snapref_adapter,
+    logger,
+    snapref_modes,
+)
 from lib_anima_ref.snapref import encode_snapref_image, patch_unet_for_snapref
 from modules import scripts, shared
 from modules.prompt_parser import SdConditioning
@@ -46,6 +54,8 @@ from modules.ui_components import InputAccordion
 
 V2_LAYOUTS = [("Side by side", "stitch"), ("Latent blend", "blend")]
 PILOT_LAYOUTS = [*V2_LAYOUTS, ("Separate frames", "attention")]
+SNAPREF_BASE_MODES = [("Character & Style", "cs"), ("Character", "char")]
+SNAPREF_STYLE_MODES = [*SNAPREF_BASE_MODES, ("Style", "style")]
 
 
 def _is_lobe_theme_active() -> bool:
@@ -728,7 +738,7 @@ class AnimaRefAdapterForForge(scripts.Script):
                 gr.update(visible=show_guidance and str(corr_val).lower() == "rescale"),  # rescale_phi
             ]
 
-        def _on_lora_change(selected_lora, layout="stitch", guidance_on=False, corr_val="apg"):
+        def _on_lora_change(selected_lora, layout="stitch", guidance_on=False, corr_val="apg", mode_val="cs"):
             path, snapref_file, snapref = _is_snapref_selected(selected_lora)
             valid = snapref_file if snapref else is_anima_adapter(path)
             released = selected_lora in DOWNLOADABLE_FILES
@@ -746,9 +756,15 @@ class AnimaRefAdapterForForge(scripts.Script):
                 asym = selected_lora == V2_LORA_FILENAME or (valid and anima_ref_metadata(path).get("arch") == "asym")
                 choices = V2_LAYOUTS if asym else PILOT_LAYOUTS
                 layout_update = gr.update(choices=choices, value=layout if layout in dict(choices).values() else "stitch")
+            has_style = bool(
+                snapref and (selected_lora in SNAPREF_STYLE_FILES or (snapref_file and "style" in snapref_modes(path)))
+            )
+            mode_choices = SNAPREF_STYLE_MODES if has_style else SNAPREF_BASE_MODES
+            valid_mode = mode_val if mode_val in dict(mode_choices).values() else "cs"
+            mode_update = gr.update(visible=snapref, choices=mode_choices, value=valid_mode)
             visibility = [gr.update(visible=not snapref) for _ in legacy_controls]
             guidance_vis = _guidance_visibility(snapref, guidance_on, corr_val)
-            return download, gr.update(value=status), gr.update(visible=snapref), *visibility, *guidance_vis, layout_update, gr.update(visible=snapref)
+            return download, gr.update(value=status), gr.update(visible=snapref), *visibility, *guidance_vis, layout_update, mode_update
 
         legacy_controls = [combine_row, presets_header, presets_row, strength, framing]
         guidance_controls = [guidance_row, ref_guidance, ref_end, correction_row, rescale_phi]
@@ -764,21 +780,21 @@ class AnimaRefAdapterForForge(scripts.Script):
 
         lora_name.change(
             fn=_on_lora_change,
-            inputs=[lora_name, combine_mode, snapref_guidance, correction],
+            inputs=[lora_name, combine_mode, snapref_guidance, correction, snapref_mode],
             outputs=adapter_controls,
             queue=False,
             show_progress=False,
         )
 
-        def _refresh_loras(current_val, layout="stitch", guidance_on=False, corr_val="apg"):
+        def _refresh_loras(current_val, layout="stitch", guidance_on=False, corr_val="apg", mode_val="cs"):
             choices = _lora_choices()
             if current_val and current_val not in choices:
                 choices.append(current_val)
-            return gr.update(choices=[(_adapter_label(name), name) for name in choices]), *_on_lora_change(current_val, layout, guidance_on, corr_val)
+            return gr.update(choices=[(_adapter_label(name), name) for name in choices]), *_on_lora_change(current_val, layout, guidance_on, corr_val, mode_val)
 
         refresh_btn.click(
             fn=_refresh_loras,
-            inputs=[lora_name, combine_mode, snapref_guidance, correction],
+            inputs=[lora_name, combine_mode, snapref_guidance, correction, snapref_mode],
             outputs=[lora_name, *adapter_controls],
             queue=False,
             show_progress=False,
@@ -798,7 +814,7 @@ class AnimaRefAdapterForForge(scripts.Script):
             show_progress=True,
         ).then(
             fn=_on_lora_change,
-            inputs=[lora_name, combine_mode, snapref_guidance, correction],
+            inputs=[lora_name, combine_mode, snapref_guidance, correction, snapref_mode],
             outputs=adapter_controls,
             queue=False,
         )
@@ -1220,7 +1236,7 @@ def _register_xyz_axis_options():
             "[Anima Ref] SnapRef Mode",
             str,
             partial(_xyz_set, field="snapref_mode"),
-            choices=lambda: ["cs", "char"],
+            choices=lambda: ["cs", "char", "style"],
         ),
         xyz_grid.AxisOption(
             "[Anima Ref] SnapRef Layout",

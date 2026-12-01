@@ -19,9 +19,9 @@
 | --- | --- | --- |
 | Anima Ref v2 | `anima_ref_adapter_v2_r64.safetensors` | Side by side, Latent blend |
 | Anima Ref Pilot | `anima_ref_adapter_pilot_r32.safetensors` | Side by side, Latent blend, Separate frames |
-| SnapRef | v2a stable, v2a-pre1, v2a-pre2, v1a и v1b в BF16 и FP8 | Separate, Side by side |
+| SnapRef | v2a stable, v2s-pre1 (с режимом Style), v2a-pre1, v2a-pre2, v1a и v1b в BF16 и FP8 | Separate, Side by side |
 
-При загрузке расширение преобразует веса SnapRef FP8 в BF16. SnapRef поддерживает 28-блочную Anima и направляет веса в исходные блоки известной 40-блочной архитектуры Anima 2.9B. [Файлы Anima](https://huggingface.co/circlestone-labs/Anima) · [Веса Anima Ref](https://huggingface.co/ElectronGirl/anima-ref-adapter) · [Релизы SnapRef](https://github.com/ArcAnima/SnapRef#quick-start) · [Файлы SnapRef v2a stable](https://civitai.com/models/3028191/snapref?modelVersionId=3457619)
+При загрузке расширение преобразует веса SnapRef FP8 в BF16. И Anima Ref, и SnapRef поддерживают 28-блочную Anima и автоматически направляют свои хуки в исходные блоки 40-блочной архитектуры Anima 2.9B, не затрагивая 12 добавленных слоёв. [Файлы Anima](https://huggingface.co/circlestone-labs/Anima) · [Веса Anima Ref](https://huggingface.co/ElectronGirl/anima-ref-adapter) · [Релизы SnapRef](https://github.com/ArcAnima/SnapRef#quick-start) · [Файлы SnapRef v2a stable](https://civitai.com/models/3028191/snapref?modelVersionId=3457619) · [Файлы SnapRef v2s-pre1](https://huggingface.co/0ppxnhximxr/snapref-v2s)
 
 ## Установка
 
@@ -40,7 +40,7 @@ git clone https://github.com/LeonWGal/anima-ref-adapter-neo sd-forge-anima-ref-a
 1. Выберите чекпойнт Anima и откройте **Anima Ref Adapter** в txt2img или img2img.
 2. В **Adapter LoRA** выберите адаптер. Кнопка **Download weights** скачивает файл заранее. Расширение также скачивает отсутствующие веса из списка при первой генерации с референсом. Для ручной установки положите файл в каталог `models` расширения и нажмите **Refresh**.
 3. Загрузите или вставьте изображение в **Ref 1**. На вкладке появится отметка, а под картинкой откроется регулятор веса.
-4. Для SnapRef выберите **Character & Style** или **Character**. В режиме **Character** задайте желаемый стиль в промпте.
+4. Для SnapRef выберите **Character & Style**, **Character** или **Style** (v2s-pre1). В режиме **Character** задайте желаемый стиль в промпте, а в режиме **Style** опишите в промпте персонажа и сцену.
 5. Опишите новую сцену и запустите генерацию. Включите **Show processed references in gallery**, чтобы увидеть обработанные изображения, которые получил адаптер.
 
 Для нескольких ракурсов одного персонажа используйте **Separate** и настройте веса слотов. В этом режиме **Ref size (MP)** ограничивает размер каждого референса отдельно. Для двух персонажей выберите **Side by side**, разложите картинки по слотам и укажите в промпте, кто находится слева и справа.

@@ -19,9 +19,9 @@ Use an Anima checkpoint with its text encoder and VAE configured in Forge Neo. C
 | --- | --- | --- |
 | Anima Ref v2 | `anima_ref_adapter_v2_r64.safetensors` | Side by side, Latent blend |
 | Anima Ref Pilot | `anima_ref_adapter_pilot_r32.safetensors` | Side by side, Latent blend, Separate frames |
-| SnapRef | v2a stable, v2a-pre1, v2a-pre2, v1a, and v1b in BF16 and FP8 | Separate, Side by side |
+| SnapRef | v2a stable, v2s-pre1 (with Style mode), v2a-pre1, v2a-pre2, v1a, and v1b in BF16 and FP8 | Separate, Side by side |
 
-The extension converts SnapRef FP8 weights to BF16 at load time. SnapRef supports the 28-block Anima layout and maps its weights to the original blocks in the known 40-block Anima 2.9B layout. [Anima model files](https://huggingface.co/circlestone-labs/Anima) · [Anima Ref weights](https://huggingface.co/ElectronGirl/anima-ref-adapter) · [SnapRef releases](https://github.com/ArcAnima/SnapRef#quick-start) · [SnapRef v2a stable files](https://civitai.com/models/3028191/snapref?modelVersionId=3457619)
+The extension converts SnapRef FP8 weights to BF16 at load time. Both Anima Ref and SnapRef support the 28-block Anima layout and automatically route their hooks to the original blocks in the 40-block Anima 2.9B layout without modifying the 12 inserted layers. [Anima model files](https://huggingface.co/circlestone-labs/Anima) · [Anima Ref weights](https://huggingface.co/ElectronGirl/anima-ref-adapter) · [SnapRef releases](https://github.com/ArcAnima/SnapRef#quick-start) · [SnapRef v2a stable files](https://civitai.com/models/3028191/snapref?modelVersionId=3457619) · [SnapRef v2s-pre1 files](https://huggingface.co/0ppxnhximxr/snapref-v2s)
 
 ## Installation
 
@@ -40,7 +40,7 @@ git clone https://github.com/LeonWGal/anima-ref-adapter-neo sd-forge-anima-ref-a
 1. Select an Anima checkpoint and open **Anima Ref Adapter** in txt2img or img2img.
 2. Select an adapter in **Adapter LoRA**. Use **Download weights** to fetch the file in advance. The extension also fetches missing listed weights when you generate with a reference. For manual installs, put the adapter file in the extension's `models` directory and select **Refresh**.
 3. Upload or paste a reference into **Ref 1**. A check mark appears on the slot and its weight control becomes available.
-4. With SnapRef, choose **Character & Style** or **Character**. In **Character** mode, describe the desired style in the prompt.
+4. With SnapRef, choose **Character & Style**, **Character**, or **Style** (v2s-pre1). In **Character** mode, describe the desired style in the prompt; in **Style** mode, describe the character and scene in the prompt.
 5. Describe the new scene and generate. Enable **Show processed references in gallery** to inspect the images the adapter received.
 
 For multiple views of one character, use SnapRef **Separate** and adjust each slot's weight. **Ref size (MP)** limits each reference individually in this layout. For two characters, use **Side by side**, order the images by slot, and describe who appears on the left and right.
