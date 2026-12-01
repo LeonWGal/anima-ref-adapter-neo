@@ -9,6 +9,7 @@ from typing import Optional
 
 import gradio as gr
 import numpy as np
+import torch
 from PIL import Image
 
 EXT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -115,6 +116,35 @@ def _calc_anima_1mp_resolution(img: Image.Image) -> tuple[int, int]:
     snap_w = max(512, min(2048, int(round(raw_w / 64.0) * 64)))
     snap_h = max(512, min(2048, int(round(raw_h / 64.0) * 64)))
     return snap_w, snap_h
+
+
+def _extract_snapref_conditioning(cond) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Extract cross-attention context and optional negative NegPiP mask from conditioning output."""
+    if isinstance(cond, dict):
+        crossattn = cond.get("crossattn")
+        if not isinstance(crossattn, torch.Tensor) or crossattn.ndim not in (2, 3):
+            raise ValueError(
+                f"Expected tensor 'crossattn' (2D or 3D) in conditioning dict, got keys {list(cond.keys())}."
+            )
+        context = crossattn.unsqueeze(0) if crossattn.ndim == 2 else crossattn
+        negpip_mask: Optional[torch.Tensor] = None
+        raw_mask = cond.get("c_negpip_mask")
+        if isinstance(raw_mask, torch.Tensor) and raw_mask.ndim in (2, 3):
+            mask = raw_mask.unsqueeze(0) if raw_mask.ndim == 2 else raw_mask
+            if bool((mask < 0).any()):
+                negpip_mask = mask
+        return context, negpip_mask
+
+    if isinstance(cond, torch.Tensor) and cond.ndim in (2, 3):
+        context = cond.unsqueeze(0) if cond.ndim == 2 else cond
+        return context, None
+
+    if isinstance(cond, (list, tuple)) and cond and isinstance(cond[0], torch.Tensor) and cond[0].ndim in (2, 3):
+        first = cond[0]
+        context = first.unsqueeze(0) if first.ndim == 2 else first
+        return context, None
+
+    raise TypeError(f"Unsupported SnapRef conditioning format: {type(cond).__name__}.")
 
 
 class AnimaRefAdapterForForge(scripts.Script):
@@ -979,9 +1009,10 @@ class AnimaRefAdapterForForge(scripts.Script):
                             references.append((ref, eff_weight))
                             previews.append(preview)
                         caption = str(ref_caption or "").strip()
-                        context = p.sd_model.get_learned_conditioning(
+                        cond = p.sd_model.get_learned_conditioning(
                             SdConditioning([caption], is_negative_prompt=not caption)
-                        )[0]
+                        )
+                        context, ref_negpip_mask = _extract_snapref_conditioning(cond)
                         unet = patch_unet_for_snapref(
                             unet,
                             references,
@@ -994,6 +1025,7 @@ class AnimaRefAdapterForForge(scripts.Script):
                             correction=str(correction),
                             rescale_phi=float(rescale_phi),
                             ref_end=float(ref_end),
+                            ref_negpip_mask=ref_negpip_mask,
                         )
                     except Exception as exc:
                         raise gr.Error(f"[SnapRef] {exc}") from exc
@@ -1121,6 +1153,9 @@ class AnimaRefAdapterForForge(scripts.Script):
         self._release_sampling_state()
 
     def postprocess(self, p, processed, *args):
+        self._release_sampling_state()
+        if processed is None:
+            return
         if getattr(self, "_last_letterboxed_list", None):
             for lb in self._last_letterboxed_list:
                 processed.extra_images.append(lb)

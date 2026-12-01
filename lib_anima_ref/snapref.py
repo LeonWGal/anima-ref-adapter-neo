@@ -29,6 +29,7 @@ from .adapter import (
 
 
 SNAPREF_KEY = "anima_snapref"
+_SNAPREF_MEM_KEY = "_anima_snapref_preserved_memory"
 _BASE_BLOCKS_IN_29B = (
     0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 18, 19,
     20, 22, 23, 25, 26, 28, 29, 31, 32, 34, 35, 37, 38, 39,
@@ -167,7 +168,7 @@ def _attention_forward(attn, original, index, state):
 
 
 @torch.no_grad()
-def _encode_reference(dm, x, ref, context, mode_embed, ref_t, state):
+def _encode_reference(dm, x, ref, context, mode_embed, ref_t, state, negpip_mask: torch.Tensor | None = None):
     stride = dm.patch_spatial
     ref = pad_to_patch_size(ref.to(x), (dm.patch_temporal, stride, stride))
     offset = tuple(
@@ -184,6 +185,7 @@ def _encode_reference(dm, x, ref, context, mode_embed, ref_t, state):
     if mode_embed is not None:
         timestep = timestep + mode_embed.to(timestep)[None, None, :]
     context = context.to(x)
+    ref_options = {"negpip_mask": negpip_mask.to(x)} if negpip_mask is not None else {}
     latent = latent.float() if latent.dtype == torch.float16 else latent
 
     state.stream = "ref"
@@ -191,15 +193,15 @@ def _encode_reference(dm, x, ref, context, mode_embed, ref_t, state):
     for block in dm.blocks:
         latent = block.forward(
             latent, timestep, context,
-            rope_emb_L_1_1_D=rope, adaln_lora_B_T_3D=adaln, extra_per_block_pos_emb=None, transformer_options={},
+            rope_emb_L_1_1_D=rope, adaln_lora_B_T_3D=adaln, extra_per_block_pos_emb=None, transformer_options=ref_options,
         )
     kv = state.record
     state.record = None
     return kv
 
 
-def _encode_references(dm, x, references, context, mode_embed, ref_t, state):
-    records = [_encode_reference(dm, x, ref, context, mode_embed, ref_t, state) for ref, _ in references]
+def _encode_references(dm, x, references, context, mode_embed, ref_t, state, negpip_mask: torch.Tensor | None = None):
+    records = [_encode_reference(dm, x, ref, context, mode_embed, ref_t, state, negpip_mask=negpip_mask) for ref, _ in references]
     bias = None
     if any(weight != 1.0 for _, weight in references):
         bias = torch.cat([
@@ -229,6 +231,7 @@ def patch_unet_for_snapref(
     correction: str = "apg",
     rescale_phi: float = 0.5,
     ref_end: float = 1.0,
+    ref_negpip_mask: torch.Tensor | None = None,
 ):
     """Attach the SnapRef streams and share the reference cache across sampling steps."""
     if not references or all(weight == 0 for _, weight in references):
@@ -251,20 +254,30 @@ def patch_unet_for_snapref(
             name = f"blocks.{block_map[int(index)]}.{suffix}"
         attr = f"diffusion_model.{name}.forward"
         original = m.get_model_object(attr)
-        m.add_object_patch(attr, _lora_forward(original, streams, state, cache, token))
+        original = getattr(original, "_snapref_inner", original)
+        wrapped = _lora_forward(original, streams, state, cache, token)
+        wrapped._snapref_inner = original
+        m.add_object_patch(attr, wrapped)
 
     for index, block in enumerate(dm.blocks):
         attr = f"diffusion_model.blocks.{index}.self_attn.forward"
         original = m.get_model_object(attr)
-        m.add_object_patch(attr, _attention_forward(block.self_attn, original, index, state))
+        original = getattr(original, "_snapref_inner", original)
+        wrapped = _attention_forward(block.self_attn, original, index, state)
+        wrapped._snapref_inner = original
+        m.add_object_patch(attr, wrapped)
 
     dtype_size = torch.empty((), dtype=unet.model.computation_dtype).element_size()
     tokens = sum((ref.shape[-2] // dm.patch_spatial) * (ref.shape[-1] // dm.patch_spatial) for ref, _ in references)
     kv_bytes = 2 * len(dm.blocks) * tokens * dm.blocks[0].x_dim * dtype_size
     lora_bytes = sum((a.numel() + b.numel()) * dtype_size for streams in weights.values() for a, b, _ in streams.values())
-    m.add_extra_preserved_memory_during_sampling(kv_bytes + lora_bytes)
+    reserve_bytes = kv_bytes + lora_bytes
+    prev_reserve = m.model_options.get("transformer_options", {}).get(_SNAPREF_MEM_KEY, 0)
+    m.add_extra_preserved_memory_during_sampling(reserve_bytes - prev_reserve)
+    m.set_transformer_option(_SNAPREF_MEM_KEY, reserve_bytes)
 
     original_forward = m.get_model_object("diffusion_model.forward")
+    original_forward = getattr(original_forward, "_snapref_inner", original_forward)
     kv_key = (token, "kv")
 
     def wrapped_forward(x, timesteps, context, padding_mask=None, **kwargs):
@@ -280,7 +293,9 @@ def patch_unet_for_snapref(
                 cached = cache.get(kv_key)
                 if cached is None or cached[0] != target:
                     cache.pop(kv_key, None)
-                    cached = target, _encode_references(dm, x, references, reference_context, mode_embed, ref_t, state)
+                    cached = target, _encode_references(
+                        dm, x, references, reference_context, mode_embed, ref_t, state, negpip_mask=reference_mask
+                    )
                     cache[kv_key] = cached
                 state.kv, state.bias = cached[1]
                 if not all(use):
@@ -297,9 +312,18 @@ def patch_unet_for_snapref(
             state.stream = state.record = state.kv = state.bias = state.rows = None
 
     reference_context = context.detach().cpu()
+    reference_mask = ref_negpip_mask.detach().cpu() if ref_negpip_mask is not None else None
     ref_t = int(metadata.get("ref_t", 10))
+    wrapped_forward._snapref_inner = original_forward
     m.add_object_patch("diffusion_model.forward", wrapped_forward)
     m.set_transformer_option(SNAPREF_KEY, token)
+    existing_post_cfg = m.model_options.get("sampler_post_cfg_function")
+    if existing_post_cfg:
+        m.model_options["sampler_post_cfg_function"] = [
+            fn for fn in existing_post_cfg if not getattr(fn, "_snapref_post_cfg", False)
+        ]
     if in_uncond:
-        m.set_model_sampler_post_cfg_function(make_post_cfg(ref_guidance, correction, rescale_phi, ref_end))
+        post_cfg = make_post_cfg(ref_guidance, correction, rescale_phi, ref_end)
+        post_cfg._snapref_post_cfg = True
+        m.set_model_sampler_post_cfg_function(post_cfg)
     return m
